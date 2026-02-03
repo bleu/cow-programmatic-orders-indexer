@@ -1,55 +1,94 @@
-# Programmatic Orders API
+# ComposableCoW Signature Decoder PoC
 
-A proof of concept demonstrating how to match CoW Protocol order UIDs with Perpetual Swap conditional orders using an event-driven indexing approach.
+A proof of concept demonstrating how to match CoW Protocol order UIDs with ComposableCoW conditional orders by **decoding the order signature**.
 
 ## Overview
 
-This project shows how to track and correlate conditional orders created via [ComposableCoW](https://github.com/cowprotocol/composable-cow) with their actual trades on the GPv2Settlement contract. It specifically focuses on **Perpetual Swap orders**, a type of programmatic order that executes recurring swaps.
+This project shows how to link orders from the CoW Protocol API back to their originating `ConditionalOrderCreated` events by decoding the EIP-1271 signature. This approach works for any ComposableCoW order type (Perpetual Swaps, TWAP, etc.) and doesn't require on-chain calls.
 
-## How Order UID Matching Works
+The challenge with programmatic orders is that the order details are computed dynamically by a handler contract. The order UID alone doesn't reveal which conditional order created it. However, the **signature contains all the information needed** to trace back to the original conditional order.
 
-CoW Protocol order UIDs are 112-character hex strings composed of three parts:
+## How Signature Decoding Works
+
+When a ComposableCoW order is submitted to CoW Protocol, it uses EIP-1271 signature verification. For Safe wallets, the signature follows a specific structure that embeds the ComposableCoW payload.
+
+### Signature Structure
 
 ```
-orderUid = [32-byte order digest] + [20-byte owner address] + [4-byte validTo timestamp]
+┌─────────────────────────────────────────────────────────────────┐
+│ Safe Signature                                                   │
+│ selector: safeSignature(bytes32,bytes32,bytes,bytes)            │
+├─────────────────────────────────────────────────────────────────┤
+│ ├── domainSeparator (bytes32)                                   │
+│ ├── typeHash (bytes32)                                          │
+│ ├── encodeData (bytes)                                          │
+│ └── payload (bytes) ◄─── Contains ComposableCoW data            │
+│     ├── proof (bytes32[])    - Merkle proof (if using root)     │
+│     ├── params (tuple)                                          │
+│     │   ├── handler (address)  - e.g., PerpetualSwap handler    │
+│     │   ├── salt (bytes32)                                      │
+│     │   └── staticInput (bytes) - Handler-specific parameters   │
+│     └── offchainInput (bytes)                                   │
+└─────────────────────────────────────────────────────────────────┘
 ```
-
-The challenge with programmatic orders is that the order details are not stored on-chain at creation time. Instead, they are computed dynamically by a handler contract when the order is ready to be executed.
 
 ### Matching Flow
 
 ```
 1. ConditionalOrderCreated event
-   └── Store: owner, handler, salt, staticInput
+   ├── Compute hash = keccak256(abi.encode(handler, salt, staticInput))
+   └── Store: owner, handler, salt, staticInput, hash
 
-2. GPv2Settlement:Trade event
-   ├── Look up conditional orders by owner + perpetual swap handler
-   ├── For each matching order:
-   │   ├── Call getTradeableOrderWithSignature() on ComposableCoW
-   │   ├── Hash the returned GPv2Order to get the digest
-   │   ├── Reconstruct orderUid = digest + owner + validTo
-   │   └── Compare with trade event's orderUid
-   └── If match found → Record the link in database
+2. Order from CoW Protocol API
+   ├── Check if signature starts with safeSignature selector
+   ├── Decode Safe signature to extract payload
+   ├── Decode payload to get ComposableCoW params
+   ├── Compute hash = keccak256(abi.encode(params))
+   └── Match hash with indexed conditional orders
 ```
 
 ### Key Steps
 
-1. **Index conditional orders**: When a `ConditionalOrderCreated` event is emitted, store the order parameters (owner, handler, salt, staticInput).
+1. **Index conditional orders**: When a `ConditionalOrderCreated` event is emitted, compute and store the hash of `(handler, salt, staticInput)`.
 
-2. **Listen for trades**: When a `Trade` event occurs on GPv2Settlement, query for all perpetual swap orders belonging to that owner.
+2. **Decode the signature**: Extract the function selector to identify Safe signatures, then decode the ABI-encoded parameters.
 
-3. **Reconstruct the order**: Call `getTradeableOrderWithSignature()` on the ComposableCoW contract to get the current executable order details.
+3. **Extract the payload**: The fourth parameter of `safeSignature` contains the ComposableCoW payload with proof and order params.
 
-4. **Compute the order UID**: Hash the order using CoW Protocol's standard hashing function and concatenate with owner and validTo.
+4. **Hash and match**: Compute the same hash from the decoded params and match against indexed conditional orders.
 
-5. **Match**: Compare the computed UID with the trade event's orderUid to establish the link.
+## Code Walkthrough
+
+### Signature Decoding Functions
+
+```typescript
+// 1. Check if signature uses Safe's safeSignature format
+function getSignatureSelectorAndData(signature: Hex) {
+  const selector = signature.slice(0, 10);
+  const isSafe = selector === SAFE_SIGNATURE_SELECTOR;
+  return { selector, data, isSafe };
+}
+
+// 2. Decode Safe signature to extract components
+function decodeSafeSignatureData(signatureData: Hex) {
+  // Returns: domainSeparator, typeHash, encodeData, payload
+  return decodeAbiParameters([...], signatureData);
+}
+
+// 3. Decode ComposableCoW payload and hash the params
+function hashComposableCoWPayload(payload: Hex) {
+  // Decode: { proof, params: { handler, salt, staticInput }, offchainInput }
+  // Return: keccak256(abi.encode(params))
+}
+```
 
 ## Architecture
 
 Built with [Ponder](https://ponder.sh), an event indexing framework, the application:
 
 - Listens to `ComposableCoW:ConditionalOrderCreated` events
-- Listens to `GPv2Settlement:Trade` events
+- Computes and stores the conditional order hash
+- Decodes signatures from order examples to match them back to events
 - Exposes GraphQL and SQL APIs for querying matched orders
 
 ## Contract Addresses (Ethereum Mainnet)
@@ -57,7 +96,6 @@ Built with [Ponder](https://ponder.sh), an event indexing framework, the applica
 | Contract | Address |
 |----------|---------|
 | ComposableCoW | `0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74` |
-| GPv2Settlement | `0x9008D19f58AAbD9eD0D60971565AA8510560ab41` |
 | Perpetual Swap Handler | `0x519ba24e959e33b3b6220ca98bd353d8c2d89920` |
 
 ## Getting Started
@@ -113,28 +151,37 @@ Stores all conditional orders indexed from ComposableCoW.
 | handler | text | Handler contract address |
 | salt | text | Order salt |
 | staticInput | text | Static input for the handler |
+| hash | text | keccak256 hash of (handler, salt, staticInput) |
+| txHash | text | Transaction hash of the creation event |
 
-### trades
+### orders
 
-Links trade events to their corresponding conditional orders.
+Links CoW Protocol orders to their corresponding conditional orders.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| id | text | Trade event ID (primary key) |
-| orderUid | text | The matched order UID |
+| orderUid | text | The CoW Protocol order UID (primary key) |
 | conditionalOrderId | text | Reference to conditional order |
 
 ## Limitations
 
 This is a proof of concept with the following limitations:
 
+- Uses a hardcoded order example for demonstration purposes
+- Only handles Safe wallet signatures (safeSignature selector)
 - Only indexes a specific block range on mainnet
-- Only matches Perpetual Swap orders (single handler address)
-- Order kind is hardcoded to SELL (TODO: decode from perpetual order data)
+
+## Why This Approach?
+
+For programmatic orders where on-chain parameters affect the final order (like oracle prices), you cannot simply reconstruct the order UID from stored data. The signature, however, contains:
+
+1. The exact conditional order params used to create the order
+2. Merkle proofs (for orders using merkle roots)
+3. Off-chain inputs provided at execution time
+
+By decoding the signature, we can trace any ComposableCoW order back to its origin without requiring on-chain calls or storing execution-time data.
 
 ## Dependencies
 
-- [@cowprotocol/cow-sdk](https://github.com/cowprotocol/cow-sdk) - Order hashing utilities
-- [@cowprotocol/sdk-viem-adapter](https://github.com/cowprotocol/sdk-viem-adapter) - Viem provider adapter
 - [ponder](https://ponder.sh) - Blockchain event indexing framework
-- [viem](https://viem.sh) - Ethereum client library
+- [viem](https://viem.sh) - Ethereum client library (ABI encoding/decoding)

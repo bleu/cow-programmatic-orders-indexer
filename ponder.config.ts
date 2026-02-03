@@ -1,8 +1,6 @@
 import { createConfig } from "ponder";
 
 import { ComposableCowAbi } from "./abis/ComposableCowAbi";
-import { GPv2SettlementAbi } from "./abis/GPv2SettlementAbi";
-import { COMPOSABLE_COW_ADDRESS, GPV2_SETTLEMENT_ADDRESS } from "./src/consts";
 
 export default createConfig({
   chains: {
@@ -15,15 +13,8 @@ export default createConfig({
     ComposableCow: {
       chain: "mainnet",
       abi: ComposableCowAbi,
-      address: COMPOSABLE_COW_ADDRESS,
+      address: "0xfdaFc9d1902f4e0b84f65F49f244b32b31013b74",
       startBlock: 17883049,
-      endBlock: 24278430,
-    },
-    GPv2Settlement: {
-      chain: "mainnet",
-      abi: GPv2SettlementAbi,
-      address: GPV2_SETTLEMENT_ADDRESS,
-      startBlock: 24278415,
       endBlock: 24278430,
     },
   },

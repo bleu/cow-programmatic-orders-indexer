@@ -1,26 +1,37 @@
-import { and, eq } from "ponder";
 import { ponder } from "ponder:registry";
-import { conditionalOrder, trade } from "ponder:schema";
-import {
-  COMPOSABLE_COW_ADDRESS,
-  PERPETUAL_SWAP_ORDER_HANDLER_ADDRESS,
-} from "./consts";
-import { ComposableCowAbi } from "../abis/ComposableCowAbi";
-import { Address, toHex, zeroAddress } from "viem";
-import {
-  hashOrder,
-  OrderBalance,
-  OrderSigningUtils,
-  OrderKind,
-  setGlobalAdapter,
-} from "@cowprotocol/cow-sdk";
-import { ADAPTER } from "./cowSdk";
+import { conditionalOrder, orders } from "ponder:schema";
+import { decodeAbiParameters, encodeAbiParameters, Hex, keccak256 } from "viem";
+import { PERPETUAL_ORDER_EXAMPLE } from "./perpetualOrderExample";
+import { toFunctionSelector } from "viem";
 
-setGlobalAdapter(ADAPTER);
+export const SAFE_SIGNATURE_SELECTOR = toFunctionSelector(
+  "safeSignature(bytes32,bytes32,bytes,bytes)"
+);
 
 ponder.on(
   "ComposableCow:ConditionalOrderCreated",
   async ({ event, context }) => {
+    const encoded = encodeAbiParameters(
+      [
+        {
+          type: "tuple",
+          components: [
+            { name: "handler", type: "address" },
+            { name: "salt", type: "bytes32" },
+            { name: "staticInput", type: "bytes" },
+          ],
+        },
+      ],
+      [
+        {
+          handler: event.args.params.handler,
+          salt: event.args.params.salt,
+          staticInput: event.args.params.staticInput,
+        },
+      ]
+    );
+    const hash = keccak256(encoded);
+
     await context.db
       .insert(conditionalOrder)
       .values({
@@ -29,80 +40,118 @@ ponder.on(
         staticInput: event.args.params.staticInput,
         handler: event.args.params.handler,
         salt: event.args.params.salt,
+        hash: hash,
+        txHash: event.transaction.hash,
+      })
+      .onConflictDoNothing();
+
+    // Try to match with perpetual order example for PoC purposes
+    const { isSafe, data: signatureData } = getSignatureSelectorAndData(
+      PERPETUAL_ORDER_EXAMPLE.signature as Hex
+    );
+
+    if (!isSafe) {
+      return;
+    }
+
+    const { payload } = decodeSafeSignatureData(signatureData as Hex);
+
+    const signatureHash = hashComposableCoWPayload(payload);
+
+    if (signatureHash.toLowerCase() !== hash.toLowerCase()) {
+      return;
+    }
+
+    await context.db
+      .insert(orders)
+      .values({
+        orderUid: PERPETUAL_ORDER_EXAMPLE.uid,
+        conditionalOrderId: event.id,
       })
       .onConflictDoNothing();
   }
 );
 
-ponder.on("GPv2Settlement:Trade", async ({ event, context }) => {
-  const owner = event.args.owner;
+function getEip1271OwnerAndSignature(encodedSignature: Hex) {
+  const owner = encodedSignature.slice(0, 42);
+  const signature = "0x" + encodedSignature.slice(42);
 
-  const perpetualOrders = await context.db.sql
-    .select()
-    .from(conditionalOrder)
-    .where(
-      and(
-        eq(conditionalOrder.owner, owner),
-        eq(conditionalOrder.handler, PERPETUAL_SWAP_ORDER_HANDLER_ADDRESS)
-      )
-    );
+  return {
+    owner,
+    signature,
+  };
+}
 
-  if (!perpetualOrders.length) {
-    return;
-  }
+function getSignatureSelectorAndData(signature: Hex) {
+  const selector = signature.slice(0, 10);
 
-  for (const perpetualOrder of perpetualOrders) {
-    const tradableOrderWithSignature = await context.client.readContract({
-      address: COMPOSABLE_COW_ADDRESS,
-      abi: ComposableCowAbi,
-      functionName: "getTradeableOrderWithSignature",
-      args: [
-        perpetualOrder.owner as Address,
-        {
-          handler: perpetualOrder.handler as Address,
-          salt: perpetualOrder.salt as Address,
-          staticInput: perpetualOrder.staticInput as Address,
-        },
-        "0x",
-        [],
-      ],
-      blockNumber: event.block.number - 1n,
-    });
+  const data = "0x" + signature.slice(10);
 
-    const domain = await OrderSigningUtils.getDomain(context.chain.id);
+  const isSafe =
+    selector.toLowerCase() === SAFE_SIGNATURE_SELECTOR.toLowerCase();
 
-    const tradableOrder = tradableOrderWithSignature[0];
+  return {
+    selector,
+    data,
+    isSafe,
+  };
+}
 
-    const orderDigest = hashOrder(domain, {
-      sellToken: tradableOrder.sellToken,
-      buyToken: tradableOrder.buyToken,
-      sellAmount: tradableOrder.sellAmount,
-      buyAmount: tradableOrder.buyAmount,
-      receiver:
-        tradableOrder.receiver == zeroAddress
-          ? undefined
-          : tradableOrder.receiver,
-      validTo: tradableOrder.validTo,
-      appData: tradableOrder.appData,
-      feeAmount: tradableOrder.feeAmount,
-      kind: OrderKind.SELL, // TODO: decode perpetualOrder kind from tradable perpetualOrder
-      partiallyFillable: tradableOrder.partiallyFillable,
-      sellTokenBalance: OrderBalance.ERC20,
-      buyTokenBalance: OrderBalance.ERC20,
-    });
+function decodeSafeSignatureData(signatureData: Hex) {
+  const [domainSeparator, typeHash, encodeData, payload] = decodeAbiParameters(
+    [
+      { name: "domainSeparator", type: "bytes32" },
+      { name: "typeHash", type: "bytes32" },
+      { name: "encodeData", type: "bytes" },
+      { name: "payload", type: "bytes" },
+    ],
+    signatureData
+  );
 
-    const orderUid = `${orderDigest}${owner.slice(2)}${toHex(
-      tradableOrder.validTo
-    ).slice(2)}` as `0x${string}`;
+  return {
+    domainSeparator,
+    typeHash,
+    encodeData,
+    payload,
+  };
+}
 
-    if (orderUid.toLowerCase() === event.args.orderUid) {
-      await context.db.insert(trade).values([
-        {
-          id: event.id,
-          orderUid: event.args.orderUid,
-          conditionalOrderId: perpetualOrder.id,
-        },
-      ]);
-    }
-  }
-});
+function hashComposableCoWPayload(payload: Hex) {
+  const [decoded] = decodeAbiParameters(
+    [
+      {
+        type: "tuple",
+        components: [
+          { name: "proof", type: "bytes32[]" },
+          {
+            name: "params",
+            type: "tuple",
+            components: [
+              { name: "handler", type: "address" },
+              { name: "salt", type: "bytes32" },
+              { name: "staticInput", type: "bytes" },
+            ],
+          },
+          { name: "offchainInput", type: "bytes" },
+        ],
+      },
+    ],
+    payload
+  );
+
+  const encoded = encodeAbiParameters(
+    [
+      {
+        type: "tuple",
+        components: [
+          { name: "handler", type: "address" },
+          { name: "salt", type: "bytes32" },
+          { name: "staticInput", type: "bytes" },
+        ],
+      },
+    ],
+    [decoded.params]
+  );
+
+  return keccak256(encoded);
+}
